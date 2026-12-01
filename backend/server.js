@@ -8,6 +8,7 @@ import { GoogleAuth, OAuth2Client } from "google-auth-library";
 import multer from "multer";
 import nodemailer from "nodemailer";
 import ExcelJS from "exceljs";
+import { setupExpressErrorHandler } from "posthog-node";
 import {
   createInvoiceForOrder,
   getAdminInvoice,
@@ -18,6 +19,8 @@ import {
 import { orderConfirmationEmail, paymentConfirmationEmail } from "./order-emails.js";
 import { initCommerce } from "./commerce.js";
 import { initKnowledge } from "./knowledge.js";
+import { posthog } from "./posthog.js";
+import { emitPosthogLog, shutdownPosthogLogs } from "./posthog-logs.js";
 const googleClientId = process.env.GOOGLE_CLIENT_ID || "";
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET || "";
 const googleCallbackUrl = process.env.GOOGLE_CALLBACK_URL || "";
@@ -208,11 +211,22 @@ const productSelect = `
 `;
 
 const asyncRoute = (handler) => async (request, response, next) => {
-  try {
-    await handler(request, response);
-  } catch (error) {
-    next(error);
-  }
+  const customer = await getCustomerSession(request).catch(() => null);
+  const runHandler = async () => {
+    try {
+      await handler(request, response);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  if (!posthog || !customer) return runHandler();
+
+  return posthog.withContext(
+    { distinctId: String(customer.id) },
+    runHandler,
+    { fresh: true }
+  );
 };
 
 const secureHash = (value) => crypto.createHash("sha256").update(value).digest();
@@ -415,6 +429,20 @@ const getCustomerSession = async (request, client = pool, required = false) => {
   if (result.rowCount === 0) throw new ApiError(401, "Customer session is invalid or expired");
   await client.query("UPDATE customer_sessions SET last_used_at = NOW() WHERE id = $1", [result.rows[0].sessionId]);
   return { ...result.rows[0], tokenHash };
+};
+
+const identifyCustomer = (customer) => {
+  if (!posthog) return;
+
+  posthog.identify({
+    distinctId: String(customer.id),
+    properties: {
+      $set: {
+        email: customer.email,
+        name: customer.fullName
+      }
+    }
+  });
 };
 
 const parseAddress = (body = {}, defaults = {}) => {
@@ -692,6 +720,14 @@ app.get("/api/auth/google/callback", asyncRoute(async (request, response) => {
   }
 
   const session = await createCustomerSession(customer.id);
+  identifyCustomer(customer);
+  if (posthog) {
+    posthog.capture({
+      distinctId: String(customer.id),
+      event: "customer_logged_in",
+      properties: { method: "google" }
+    });
+  }
 
   const frontendUrl = (process.env.PUBLIC_SITE_URL || "https://buva.shop").replace(/\/$/, "");
   const token = encodeURIComponent(session.token);
@@ -720,6 +756,14 @@ app.post("/api/auth/register", asyncRoute(async (request, response) => {
   });
 
 
+  identifyCustomer(result.customer);
+  if (posthog) {
+    posthog.capture({
+      distinctId: String(result.customer.id),
+      event: "account_registered",
+      properties: { method: "password" }
+    });
+  }
   response.status(201).json(result);
 }));
 app.post("/api/auth/login", asyncRoute(async (request, response) => {
@@ -741,6 +785,14 @@ app.post("/api/auth/login", asyncRoute(async (request, response) => {
   }
   const { password_hash: _passwordHash, ...customer } = result.rows[0];
   const session = await createCustomerSession(customer.id);
+  identifyCustomer(customer);
+  if (posthog) {
+    posthog.capture({
+      distinctId: String(customer.id),
+      event: "customer_logged_in",
+      properties: { method: "password" }
+    });
+  }
   response.json({ customer, session });
 }));
 
@@ -971,6 +1023,12 @@ app.post("/api/account/wishlist/:productId", asyncRoute(async (request, response
     const exists = await pool.query("SELECT 1 FROM products WHERE id=$1 AND active=TRUE", [productId]);
     if (!exists.rows[0]) throw new ApiError(404, "Product not found");
   }
+  if (posthog) {
+    posthog.capture({
+      event: "wishlist_item_added",
+      properties: { product_id: Number(productId), was_already_wishlisted: !result.rows[0] }
+    });
+  }
   response.status(201).json({ productId: Number(productId), wished: true });
 }));
 
@@ -1098,6 +1156,12 @@ app.post("/api/account/orders/:orderId/reviews", asyncRoute(async (request, resp
     reviewText
   ]);
 
+  if (posthog) {
+    posthog.capture({
+      event: "product_review_submitted",
+      properties: { product_id: productId, rating }
+    });
+  }
   response.status(201).json({
     review: {
       ...result.rows[0],
@@ -1160,6 +1224,12 @@ app.post("/api/account/orders/:orderId/return-request", asyncRoute(async (reques
       updated_at AS "updatedAt"
   `, [order.id, customer.id, reason, customerNote]);
 
+  if (posthog) {
+    posthog.capture({
+      event: "return_requested",
+      properties: { has_customer_note: Boolean(customerNote) }
+    });
+  }
   response.status(201).json({
     returnRequest: {
       ...result.rows[0],
@@ -1329,6 +1399,9 @@ app.post("/api/newsletter", asyncRoute(async (request, response) => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new ApiError(400, "A valid email is required");
   const result = await pool.query(`INSERT INTO newsletter_subscriptions (email) VALUES ($1)
     ON CONFLICT (email) DO NOTHING RETURNING id`, [email]);
+  if (posthog && result.rowCount) {
+    posthog.capture({ event: "newsletter_subscribed" });
+  }
   response.status(result.rowCount ? 201 : 200).json({ subscribed: true });
 }));
 
@@ -1343,6 +1416,12 @@ app.post("/api/support", asyncRoute(async (request, response) => {
     INSERT INTO support_tickets(customer_id,name,email,topic,message) VALUES($1,$2,$3,$4,$5)
     RETURNING id, status, created_at AS "createdAt"
   `, [customer?.id || null, name, email, topic, message]);
+  if (posthog) {
+    posthog.capture({
+      event: "support_ticket_created",
+      properties: { is_authenticated: Boolean(customer) }
+    });
+  }
   sendEmail({ to: email, subject: "We received your Buva enquiry", text: `Your support reference is ${result.rows[0].id}. We will reply soon.` });
   response.status(201).json({ ticket: result.rows[0] });
 }));
@@ -1518,6 +1597,12 @@ app.post("/api/carts/:sessionToken/items", asyncRoute(async (request, response) 
     return getCart(request.params.sessionToken, client);
   });
 
+  if (posthog) {
+    posthog.capture({
+      event: "product_added_to_cart",
+      properties: { product_id: Number(productId), quantity_added: quantity, cart_item_count: cart.itemCount }
+    });
+  }
   response.json({ cart });
 }));
 
@@ -1761,6 +1846,20 @@ app.post("/api/carts/:sessionToken/checkout", asyncRoute(async (request, respons
     return { order, payment };
   });
 
+  if (posthog) {
+    posthog.capture({
+      event: "checkout_completed",
+      properties: {
+        payment_method: result.order.paymentMethod,
+        payment_status: result.order.paymentStatus,
+        item_count: result.order.items.reduce((total, item) => total + item.quantity, 0),
+        total_paise: result.order.totalPaise,
+        discount_paise: result.order.discountPaise,
+        gift_wrap: result.order.giftWrap,
+        points_redeemed: result.order.pointsRedeemed
+      }
+    });
+  }
   sendEmail(orderConfirmationEmail(result.order));
 
   response.status(201).json(result);
@@ -1791,6 +1890,7 @@ app.post("/api/payments/razorpay/verify", asyncRoute(async (request, response) =
         o.status,
         o.payment_status,
         o.total_paise,
+        o.customer_id AS "customerId",
         o.customer_name,
         o.email,
         o.shipping_address
@@ -1840,6 +1940,7 @@ app.post("/api/payments/razorpay/verify", asyncRoute(async (request, response) =
         paymentMethod: "razorpay",
         paymentStatus: paidOrder.rows[0].payment_status,
         totalPaise: record.total_paise,
+        customerId: record.customerId,
         customerName: record.customer_name,
         email: record.email,
         shippingAddress: record.shipping_address
@@ -1847,6 +1948,13 @@ app.post("/api/payments/razorpay/verify", asyncRoute(async (request, response) =
     };
   });
 
+  if (posthog && verification.notifyPaid) {
+    posthog.capture({
+      ...(verification.order.customerId ? { distinctId: String(verification.order.customerId) } : {}),
+      event: "payment_completed",
+      properties: { payment_method: "razorpay", total_paise: verification.order.totalPaise }
+    });
+  }
   if (verification.notifyPaid) await sendEmail(paymentConfirmationEmail(verification.order));
   response.json({ verified: true, order: verification.order });
 }));
@@ -1864,7 +1972,7 @@ const processRazorpayWebhook = async (eventId, event) => {
 
     const paymentResult = await client.query(`
       SELECT p.id, p.order_id, p.status, p.amount_paise,
-        o.order_number, o.customer_name, o.email, o.total_paise
+        o.order_number, o.customer_id AS "customerId", o.customer_name, o.email, o.total_paise
       FROM payments p
       JOIN orders o ON o.id = p.order_id
       WHERE p.provider = 'razorpay' AND p.provider_order_id = $1
@@ -1889,6 +1997,7 @@ const processRazorpayWebhook = async (eventId, event) => {
       `, [payment.order_id]);
       return {
         orderNumber: payment.order_number,
+        customerId: payment.customerId,
         customerName: payment.customer_name,
         email: payment.email,
         paymentMethod: 'razorpay',
@@ -1908,7 +2017,16 @@ const processRazorpayWebhook = async (eventId, event) => {
     }
     return null;
   });
-  if (confirmedOrder) await sendEmail(paymentConfirmationEmail(confirmedOrder));
+  if (confirmedOrder) {
+    if (posthog) {
+      posthog.capture({
+        ...(confirmedOrder.customerId ? { distinctId: String(confirmedOrder.customerId) } : {}),
+        event: "payment_completed",
+        properties: { payment_method: "razorpay", total_paise: confirmedOrder.totalPaise }
+      });
+    }
+    await sendEmail(paymentConfirmationEmail(confirmedOrder));
+  }
 };
 
 app.post("/api/payments/razorpay/webhook", (request, response) => {
@@ -2933,6 +3051,12 @@ app.patch("/api/admin/orders/:identifier/status", asyncRoute(async (request, res
     }
   }
 
+  if (posthog && statusChanged) {
+    posthog.capture({
+      event: "order_status_updated",
+      properties: { status: order.status, payment_method: order.paymentMethod }
+    });
+  }
   response.json({ order, allowedTransitions: [...allowedOrderTransitions[order.status]] });
 }));
 
@@ -2942,6 +3066,10 @@ const commerce = initCommerce({
 });
 
 const knowledge = initKnowledge({ app, pool, ApiError, asyncRoute, requireAdmin, productSelect });
+
+if (posthog) {
+  setupExpressErrorHandler(posthog, app);
+}
 
 app.use((error, _request, response, _next) => {
   if (error instanceof ApiError) {
@@ -2953,6 +3081,11 @@ app.use((error, _request, response, _next) => {
   if (error?.code === "23514" || error?.code === "22P02") {
     return response.status(400).json({ error: "The submitted data is invalid" });
   }
+  emitPosthogLog({
+    severityText: "ERROR",
+    body: "api_request_failed",
+    attributes: { error_type: error?.name || "Error", status_code: 500 }
+  });
   console.error("API request failed", error);
   response.status(500).json({ error: "Internal server error" });
 });
@@ -2962,11 +3095,19 @@ app.use((_request, response) => {
 });
 
 app.listen(port, () => {
+  emitPosthogLog({
+    severityText: "INFO",
+    body: "service_started",
+    attributes: { port, runtime: "node" }
+  });
   console.log(`Buva backend listening on ${port}`);
   commerce.startJobs();
 });
 
 const shutdown = async () => {
+  emitPosthogLog({ severityText: "INFO", body: "service_stopping" });
+  if (posthog) await posthog.shutdown(3000).catch(() => {});
+  await shutdownPosthogLogs().catch(() => {});
   await pool.end();
   process.exit(0);
 };
