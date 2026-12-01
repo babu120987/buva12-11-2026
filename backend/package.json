@@ -3,14 +3,18 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "check": "node --check server.js && node --check invoices.js && node --check order-emails.js && node --check commerce.js && node --check knowledge.js"
+    "check": "node --check server.js && node --check invoices.js && node --check order-emails.js && node --check commerce.js && node --check knowledge.js && node --check posthog.js && node --check posthog-logs.js"
   },
   "dependencies": {
+    "@opentelemetry/exporter-logs-otlp-http": "^0.301.2",
+    "@opentelemetry/resources": "^3.1.1",
+    "@opentelemetry/sdk-logs": "^3.1.1",
     "exceljs": "^4.4.0",
     "express": "^4.21.2",
     "google-auth-library": "^11.0.2",
     "multer": "^2.2.0",
     "nodemailer": "^9.0.6",
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "posthog-node": "^6.2.1"
   }
 }
